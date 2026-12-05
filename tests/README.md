@@ -132,7 +132,38 @@ stubs in `cc1101_stubs/`. The SPI double fills the complete receive region and
 checks transaction lengths, inline storage, DMA allocation, header status,
 FIFO burst segmentation, error latching, and allocation cleanup. Run it with
 `ctest --test-dir tests/build -R CC1101SpiTest --output-on-failure`.
-The stubs do not emulate the radio state machine, actual DMA, or GPIO routing.
+The TX tests model radio states and FIFO drain against a simulated microsecond clock.
+The stubs do not emulate actual DMA, task scheduling, or GPIO routing.
 GDO0 input mode and the receive-only UART mapping still require an ESP-IDF build
 and later hardware verification. SPI errors stop further transfers until restart;
 this test does not imply that an unreachable radio can be forced into IDLE.
+
+## CC1101 TX procedure
+
+`CC1101SpiTest` also covers prefill-before-STX, fixed packet configuration,
+1/63/64/65/229-byte frames, the reference codec frame, bounded status sampling,
+FIFO streaming without overflow, skipped observation of TX for a short packet,
+start/completion/IDLE timeouts, underflow, status glitches, RX rearming order,
+and an SPI failure injected at every transaction of a successful long transfer.
+
+The production task polls every 500 us using a one-shot `esp_timer` and a private
+semaphore (no FreeRTOS tick rounding). Between waits it uses short polling SPI
+transactions. Refill begins at 48 FIFO bytes or fewer, normally leaving about
+10 ms of airtime. The timer and DMA workspace are allocated before radio setup;
+refills reuse the DMA workspace. Real scheduling delays still need measurement;
+`max poll gap` in the DEBUG log exposes them. The model also checks that a 20 ms
+scheduling gap is reported as underflow rather than success.
+
+Successful TX restores only the RX packet registers; forced aborts reset and
+reconfigure the radio to avoid the CC1101 extra-byte erratum. PATABLE is rewritten
+only following that reset. UART FIFO/events and decoder state are cleared before
+SRX via the host callback. A latched SPI error prevents verified RX recovery.
+
+Hardware review sources:
+- [CC1101 datasheet, packet handling and state control](https://www.ti.com/lit/ds/symlink/cc1101.pdf)
+- [CC1101 silicon errata, SPI read synchronization and extra TX byte](https://www.ti.com/lit/er/swrz020e/swrz020e.pdf)
+
+First hardware check: submit one read-only reference RQ, capture RF independently,
+and compare the pre-STX state/FIFO count, final state, TX result and RX restoration
+before testing long frames. Do not treat successful FIFO consumption as proof of
+valid RF modulation or of an Evohome response.

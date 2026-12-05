@@ -278,30 +278,41 @@ void RamsesESPComponent::process_tx_queue() {
 
   if (xQueueReceive(this->tx_msg_queue_, &tx_msg, 0) == pdTRUE) {
     if (xSemaphoreTake(this->radio_mutex_, pdMS_TO_TICKS(200)) == pdTRUE) {
-      ESP_LOGI(TAG, "Transmitting RAMSES packet: %s",
-               tx_msg.to_hgi80().c_str());
-
-      this->frame_handler_.rx_disable();
-      this->cc1101_.enter_idle_mode();
-
-      std::vector<uint8_t> raw_frame = tx_msg.to_raw_frame();
-      this->cc1101_.enter_tx_mode();
-
-      size_t sent = 0;
-      uint32_t start_ms = millis();
-      while (sent < raw_frame.size() && (millis() - start_ms < 500)) {
-        uint8_t space = this->cc1101_.write_fifo(raw_frame[sent++]);
-        if (space < 2) {
-          vTaskDelay(pdMS_TO_TICKS(2));
-        }
+      if (tx_msg.len > RAMSES_MAX_PAYLOAD) {
+        ESP_LOGE(TAG, "Rejected TX payload length: %u", tx_msg.len);
+        xSemaphoreGive(this->radio_mutex_);
+        return;
       }
-
-      this->cc1101_.fifo_end();
-      // Wait for transmission completion
-      vTaskDelay(pdMS_TO_TICKS(15));
-
-      this->cc1101_.apply_ramses_config();
-      this->frame_handler_.rx_enable();
+      const auto fifo_frame = tx_msg.to_fifo_frame();
+      if (fifo_frame.empty() || fifo_frame.size() > CC1101Driver::MAX_TX_FRAME_SIZE) {
+        ESP_LOGE(TAG, "Rejected TX FIFO length: %u", unsigned(fifo_frame.size()));
+        xSemaphoreGive(this->radio_mutex_);
+        return;
+      }
+      ESP_LOGI(TAG, "Transmitting RAMSES packet: %s", tx_msg.to_hgi80().c_str());
+      this->frame_handler_.rx_disable();
+      const TxReport report = this->cc1101_.transmit(
+          fifo_frame.data(), fifo_frame.size(), [](void *arg) {
+            auto *handler = static_cast<RamsesFrameHandler *>(arg);
+            handler->rx_flush();
+            handler->rx_enable();
+          }, &this->frame_handler_);
+      if (!report.rx_restored)
+        this->frame_handler_.rx_disable();
+      ESP_LOGD(TAG, "TX FIFO=%u before STX: MARCSTATE=0x%02X TXBYTES=0x%02X; "
+                   "final=0x%02X/0x%02X queued=%u max poll gap=%lu us",
+               unsigned(fifo_frame.size()), report.before_state, report.before_bytes,
+               report.final_state, report.final_bytes, unsigned(report.queued),
+               static_cast<unsigned long>(report.max_poll_gap_us));
+      if (report.result == TxResult::SUCCESS && report.rx_restored) {
+        ESP_LOGI(TAG, "TX result=%s duration=%lu us RX restored=YES",
+                 tx_result_name(report.result), static_cast<unsigned long>(report.duration_us));
+      } else {
+        ESP_LOGE(TAG, "TX result=%s duration=%lu us RX restored=%s%s",
+                 tx_result_name(report.result), static_cast<unsigned long>(report.duration_us),
+                 report.rx_restored ? "YES" : "NO",
+                 this->cc1101_.has_spi_error() ? " (SPI latched; radio state unverified)" : "");
+      }
 
       xSemaphoreGive(this->radio_mutex_);
     }

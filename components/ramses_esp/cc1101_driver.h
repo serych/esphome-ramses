@@ -18,6 +18,21 @@ struct CustomTxConfig {
   uint8_t packet_length{0}; // 0 = variable length
 };
 
+enum class TxResult {
+  SUCCESS, INVALID_LENGTH, RESOURCE_ERROR, IDLE_TIMEOUT, START_TIMEOUT,
+  COMPLETION_TIMEOUT, FIFO_UNDERFLOW, SPI_ERROR, UNEXPECTED_STATE, UNSTABLE_STATUS
+};
+
+struct TxReport {
+  TxResult result{TxResult::UNEXPECTED_STATE};
+  bool rx_restored{false};
+  size_t queued{0};
+  uint8_t before_state{0}, before_bytes{0}, final_state{0}, final_bytes{0};
+  uint32_t duration_us{0};
+  uint32_t max_poll_gap_us{0};
+};
+const char *tx_result_name(TxResult result);
+
 class CC1101Driver {
 public:
   CC1101Driver() = default;
@@ -31,6 +46,13 @@ public:
   uint8_t write_fifo(uint8_t b);
   void write_fifo_burst(const uint8_t *data, size_t len);
 
+  // Synchronous, task-context only. Caller suspends UART RX before this call.
+  // Optional hook clears/rearms host RX immediately before SRX, outside SPI code.
+  static constexpr size_t MAX_TX_FRAME_SIZE = 229;
+  TxReport transmit(const uint8_t *data, size_t len,
+                    void (*prepare_rx)(void *) = nullptr, void *rx_context = nullptr);
+  bool has_spi_error() const { return this->spi_failed_; }
+
   void enter_idle_mode();
   void enter_rx_mode();
   void enter_tx_mode();
@@ -42,6 +64,10 @@ public:
 
 protected:
   static constexpr size_t SPI_MAX_TRANSFER_SIZE = 64;
+  bool read_stable(uint8_t addr, uint8_t &value);
+  bool wait_marcstate(uint8_t state, uint32_t timeout_us);
+  bool restore_ramses_rx(bool reset_radio, void (*prepare_rx)(void *), void *rx_context);
+  uint8_t *tx_dma_buffer_{nullptr};
   bool spi_fail(const char *reason);
   // Latched: never continue a partially applied radio configuration after failure.
   bool spi_failed_{false};

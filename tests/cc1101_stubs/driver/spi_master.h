@@ -25,3 +25,7 @@ inline esp_err_t spi_bus_initialize(spi_host_device_t, const spi_bus_config_t *,
 inline esp_err_t spi_bus_add_device(spi_host_device_t, const spi_device_interface_config_t *, spi_device_handle_t *h) {
   *h = reinterpret_cast<void *>(1); return ESP_OK;
 }
+
+inline esp_err_t spi_device_polling_transmit(spi_device_handle_t h, spi_transaction_t *t) {
+  return spi_device_transmit(h, t);
+}

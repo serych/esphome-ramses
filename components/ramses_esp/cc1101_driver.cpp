@@ -1,8 +1,13 @@
 #include "cc1101_driver.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "esp_rom_sys.h"
 #include "esphome/core/log.h"
 #include <algorithm>
+#include <atomic>
+#include <new>
 #include <cmath>
 #include <cstring>
 
@@ -181,8 +186,10 @@ bool CC1101Driver::spi_read_bytes(uint8_t *rx_data, const uint8_t *tx_data,
   } else {
     // Both DMA regions are aligned and padded to multiples of four bytes.
     // Never pass caller stack/vector storage directly to DMA.
-    dma = static_cast<uint8_t *>(heap_caps_malloc(2 * SPI_MAX_TRANSFER_SIZE,
-                                                 MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    dma = this->tx_dma_buffer_;
+    if (dma == nullptr)
+      dma = static_cast<uint8_t *>(heap_caps_malloc(2 * SPI_MAX_TRANSFER_SIZE,
+                                                   MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (dma == nullptr)
       return this->spi_fail("DMA buffer allocation failed");
     memset(dma, 0, 2 * SPI_MAX_TRANSFER_SIZE);
@@ -190,10 +197,14 @@ bool CC1101Driver::spi_read_bytes(uint8_t *rx_data, const uint8_t *tx_data,
     t.tx_buffer = dma;
     t.rx_buffer = dma + SPI_MAX_TRANSFER_SIZE;
   }
-  esp_err_t ret = spi_device_transmit(this->spi_handle_, &t);
+  // TX uses short polling SPI transactions to keep consecutive status samples
+  // below half an RF byte time. The 500 us inter-poll wait still yields the CPU.
+  esp_err_t ret = this->tx_dma_buffer_ != nullptr
+                      ? spi_device_polling_transmit(this->spi_handle_, &t)
+                      : spi_device_transmit(this->spi_handle_, &t);
   if (ret == ESP_OK)
     memcpy(rx_data, dma == nullptr ? t.rx_data : dma + SPI_MAX_TRANSFER_SIZE, len);
-  if (dma != nullptr)
+  if (dma != nullptr && dma != this->tx_dma_buffer_)
     heap_caps_free(dma);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "spi_device_transmit failed: %d", ret);
@@ -249,6 +260,263 @@ void CC1101Driver::write_fifo_burst(const uint8_t *data, size_t len) {
     data += count;
     len -= count;
   }
+}
+
+namespace {
+// Sub-tick waits yield to other tasks even with a 10 ms FreeRTOS tick.
+// Timer callback runs on ESP_TIMER_TASK, not in interrupt context.
+class TxPollWait {
+  // Retain callback storage until an already-dispatched callback has returned.
+  // esp_timer_stop() alone is not a join on older ESP-IDF versions.
+  struct CallbackState {
+    std::atomic<unsigned> references{1};
+    SemaphoreHandle_t semaphore{xSemaphoreCreateBinary()};
+  };
+  CallbackState *state_{new (std::nothrow) CallbackState};
+  bool armed_{false};
+  static void release(CallbackState *state) {
+    if (state != nullptr && state->references.fetch_sub(1) == 1) {
+      if (state->semaphore != nullptr)
+        vSemaphoreDelete(state->semaphore);
+      delete state;
+    }
+  }
+ public:
+  esp_timer_handle_t timer{nullptr};
+  TxPollWait() {
+    if (state_ == nullptr || state_->semaphore == nullptr)
+      return;
+    esp_timer_create_args_t args{};
+    args.callback = [](void *arg) {
+      auto *state = static_cast<CallbackState *>(arg);
+      xSemaphoreGive(state->semaphore);
+      release(state);
+    };
+    args.arg = state_;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "cc1101_tx";
+    if (esp_timer_create(&args, &timer) != ESP_OK)
+      timer = nullptr;
+  }
+  ~TxPollWait() {
+    if (timer != nullptr) {
+      // For a one-shot timer, successful stop cancels the outstanding callback.
+      // Otherwise the expired/in-flight callback owns its reference until done.
+      if (armed_ && esp_timer_stop(timer) == ESP_OK)
+        release(state_);
+      esp_timer_delete(timer);
+    }
+    release(state_);
+  }
+  bool wait() {
+    if (timer == nullptr)
+      return false;
+    state_->references.fetch_add(1);
+    if (esp_timer_start_once(timer, 500) != ESP_OK) {
+      release(state_);
+      return false;
+    }
+    armed_ = true;
+    if (xSemaphoreTake(state_->semaphore, pdMS_TO_TICKS(20) + 1) != pdTRUE)
+      return false;
+    armed_ = false;
+    return true;
+  }
+};
+
+constexpr uint8_t MARC_IDLE = 0x01, MARC_RX = 0x0D, MARC_TX = 0x13;
+constexpr uint8_t MARC_TX_UNDERFLOW = 0x16;
+}
+
+const char *tx_result_name(TxResult result) {
+  switch (result) {
+    case TxResult::SUCCESS: return "success";
+    case TxResult::INVALID_LENGTH: return "invalid length";
+    case TxResult::RESOURCE_ERROR: return "timer/DMA resource error";
+    case TxResult::IDLE_TIMEOUT: return "IDLE timeout";
+    case TxResult::START_TIMEOUT: return "TX start timeout";
+    case TxResult::COMPLETION_TIMEOUT: return "TX completion timeout";
+    case TxResult::FIFO_UNDERFLOW: return "TX FIFO underflow";
+    case TxResult::SPI_ERROR: return "SPI error";
+    case TxResult::UNEXPECTED_STATE: return "unexpected radio state";
+    case TxResult::UNSTABLE_STATUS: return "unstable status register";
+  }
+  return "unknown";
+}
+
+bool CC1101Driver::read_stable(uint8_t addr, uint8_t &value) {
+  // SWRZ020E: consecutive equal samples, never the truncated SPI status count.
+  // Bound both attempts and sample separation: TXBYTES changes every ~208 us.
+  int64_t previous_time = esp_timer_get_time();
+  uint8_t previous = this->read_reg(addr);
+  for (unsigned attempt = 0; attempt < 8 && !this->spi_failed_; ++attempt) {
+    const int64_t sample_start = esp_timer_get_time();
+    uint8_t current = this->read_reg(addr);
+    const int64_t now = esp_timer_get_time();
+    if (!this->spi_failed_ && current == previous && now - previous_time < 100) {
+      value = current;
+      return true;
+    }
+    previous = current;
+    previous_time = sample_start;
+  }
+  return false;
+}
+
+bool CC1101Driver::wait_marcstate(uint8_t state, uint32_t timeout_us) {
+  const int64_t deadline = esp_timer_get_time() + timeout_us;
+  while (!this->spi_failed_ && esp_timer_get_time() < deadline) {
+    uint8_t value;
+    if (this->read_stable(CC_MARCSTATE, value) && (value & 0x1F) == state)
+      return true;
+    // Bounded setup/recovery wait only; no interrupt masking.
+    delayMicroseconds(20);
+  }
+  return false;
+}
+
+bool CC1101Driver::restore_ramses_rx(bool reset_radio, void (*prepare_rx)(void *),
+                                      void *rx_context) {
+  if (this->spi_failed_)
+    return false; // An unreachable radio cannot be claimed to be in RX.
+  if (reset_radio) {
+    // SWRZ020E "Extra Byte Transmitted": reset modulator after a forced abort.
+    this->strobe(CC_SRES);
+    delayMicroseconds(500);
+  } else {
+    this->strobe(CC_SIDLE);
+  }
+  if (!this->wait_marcstate(MARC_IDLE, 10000))
+    return false;
+  this->strobe(CC_SFTX);
+  if (reset_radio) {
+    for (uint8_t i = 0; i < CC_PARAM_MAX && !this->spi_failed_; ++i)
+      this->write_reg(i, CC_RAMSES_CFG[i]);
+    this->write_reg(CC_FIFOTHR, (CC_RAMSES_CFG[CC_FIFOTHR] & 0xF0) + 11);
+    uint8_t pa[1 + CC_PA_MAX] = {CC_PATABLE | CC_BURST};
+    memcpy(pa + 1, CC_DEFAULT_PA, sizeof(CC_DEFAULT_PA));
+    uint8_t status;
+    if (!this->spi_write_bytes(&status, pa, sizeof(pa)))
+      return false;
+    const uint8_t pa0 = this->read_reg(CC_PATABLE);
+    if (this->spi_failed_)
+      return false;
+    if (pa0 != CC_DEFAULT_PA[0])
+      return this->spi_fail("PATABLE[0] readback mismatch after TX recovery");
+  }
+  for (uint8_t addr : {CC_PKTLEN, CC_PKTCTRL1, CC_MDMCFG2, CC_MCSM1})
+    this->write_reg(addr, CC_RAMSES_CFG[addr]);
+  this->write_reg(CC_IOCFG0, 0x2E);
+  this->write_reg(CC_PKTCTRL0, 0x32);
+  this->strobe(CC_SFRX);
+  if (this->spi_failed_)
+    return false;
+  if (prepare_rx != nullptr)
+    prepare_rx(rx_context);
+  this->strobe(CC_SRX);
+  return this->wait_marcstate(MARC_RX, 10000);
+}
+
+TxReport CC1101Driver::transmit(const uint8_t *data, size_t len,
+                                void (*prepare_rx)(void *), void *rx_context) {
+  TxReport report;
+  if (data == nullptr || len == 0 || len > MAX_TX_FRAME_SIZE) {
+    report.result = TxResult::INVALID_LENGTH;
+    return report; // No radio writes, including RX recovery, for invalid frames.
+  }
+  const int64_t procedure_start = esp_timer_get_time();
+  TxPollWait poll;
+  this->tx_dma_buffer_ = static_cast<uint8_t *>(heap_caps_malloc(
+      2 * SPI_MAX_TRANSFER_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+  bool stx_issued = false;
+  auto perform = [&]() -> TxResult {
+    if (this->spi_failed_)
+      return TxResult::SPI_ERROR;
+    if (poll.timer == nullptr || this->tx_dma_buffer_ == nullptr)
+      return TxResult::RESOURCE_ERROR;
+    this->strobe(CC_SIDLE);
+    if (!this->wait_marcstate(MARC_IDLE, 10000))
+      return this->spi_failed_ ? TxResult::SPI_ERROR : TxResult::IDLE_TIMEOUT;
+    this->write_reg(CC_PKTCTRL0, 0x00); // Fixed length, no CRC or whitening.
+    this->write_reg(CC_PKTCTRL1, 0x00);
+    this->write_reg(CC_MDMCFG2, 0x10); // GFSK, no sync or hardware Manchester.
+    this->write_reg(CC_MCSM1, 0x00);   // TXOFF_MODE=IDLE.
+    this->write_reg(CC_PKTLEN, static_cast<uint8_t>(len));
+    this->strobe(CC_SFTX);
+    const size_t initial = std::min(len, size_t(64));
+    this->write_fifo_burst(data, initial);
+    if (this->spi_failed_)
+      return TxResult::SPI_ERROR;
+    if (!this->read_stable(CC_MARCSTATE, report.before_state) ||
+        !this->read_stable(CC_TXBYTES, report.before_bytes))
+      return this->spi_failed_ ? TxResult::SPI_ERROR : TxResult::UNSTABLE_STATUS;
+    if ((report.before_state & 0x1F) != MARC_IDLE || report.before_bytes != initial)
+      return TxResult::UNEXPECTED_STATE;
+    report.queued = initial;
+    const int64_t start = esp_timer_get_time();
+    // 38,383.48 bit/s, rounded up to 209 us per FIFO byte, plus startup + margin.
+    const int64_t deadline = start + 10000 + len * 209 + 10000;
+    bool started = false;
+    int64_t last_poll = start;
+    stx_issued = true;
+    this->strobe(CC_STX); // Exactly once, after prefill verification.
+    while (!this->spi_failed_) {
+      const int64_t now = esp_timer_get_time();
+      report.max_poll_gap_us = std::max(report.max_poll_gap_us,
+                                       static_cast<uint32_t>(now - last_poll));
+      last_poll = now;
+      uint8_t state, count;
+      if (!this->read_stable(CC_MARCSTATE, state) || !this->read_stable(CC_TXBYTES, count))
+        return this->spi_failed_ ? TxResult::SPI_ERROR : TxResult::UNSTABLE_STATUS;
+      state &= 0x1F;
+      report.final_state = state;
+      report.final_bytes = count;
+      if (state == MARC_TX_UNDERFLOW || (count & 0x80))
+        return TxResult::FIFO_UNDERFLOW;
+      if (count > 64)
+        return TxResult::UNEXPECTED_STATE;
+      // A one-byte packet may finish between samples: IDLE plus an empty FIFO
+      // after verified nonempty prefill proves consumption without observing TX.
+      if (state == MARC_IDLE && count == 0 && report.queued == len)
+        return TxResult::SUCCESS;
+      const bool previously_started = started;
+      if (state == MARC_TX || count < initial)
+        started = true;
+      if (state == MARC_IDLE && started)
+        return TxResult::UNEXPECTED_STATE;
+      // Calibration/settling are allowed before TX, not after it has started.
+      if (state != MARC_TX && state != MARC_IDLE &&
+          (previously_started || state < 0x03 || state > 0x0C))
+        return TxResult::UNEXPECTED_STATE;
+      if (!started && now - start >= 10000)
+        return TxResult::START_TIMEOUT;
+      if (now >= deadline)
+        return TxResult::COMPLETION_TIMEOUT;
+      if (state == MARC_TX && report.queued < len && count <= 48) {
+        // Stable count is conservative: the radio can only consume bytes until
+        // this write. Normally refill near 48 bytes (~10 ms reserve), rather
+        // than near empty. A delayed task can still underflow; detect and abort.
+        const size_t chunk = std::min(size_t(64 - count), len - report.queued);
+        this->write_fifo_burst(data + report.queued, chunk);
+        if (this->spi_failed_)
+          return TxResult::SPI_ERROR;
+        report.queued += chunk;
+      }
+      if (!poll.wait())
+        return TxResult::RESOURCE_ERROR;
+    }
+    return TxResult::SPI_ERROR;
+  };
+  report.result = perform();
+  report.rx_restored = this->restore_ramses_rx(
+      stx_issued && report.result != TxResult::SUCCESS, prepare_rx, rx_context);
+  if (this->spi_failed_)
+    report.result = TxResult::SPI_ERROR;
+  if (this->tx_dma_buffer_ != nullptr)
+    heap_caps_free(this->tx_dma_buffer_);
+  this->tx_dma_buffer_ = nullptr;
+  report.duration_us = static_cast<uint32_t>(esp_timer_get_time() - procedure_start);
+  return report;
 }
 
 void CC1101Driver::enter_idle_mode() {

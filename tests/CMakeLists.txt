@@ -148,6 +148,8 @@ add_test(NAME PollerTest COMMAND test_poller)
 add_executable(test_cc1101_spi
     test_cc1101_spi.cpp
     ../components/ramses_esp/cc1101_driver.cpp
+    ../components/ramses_esp/ramses_codec.cpp
+    ../components/ramses_esp/ramses_message.cpp
 )
 target_include_directories(test_cc1101_spi BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cc1101_stubs)
 target_compile_definitions(test_cc1101_spi PRIVATE ESP_LOGV=ESP_LOGD)
