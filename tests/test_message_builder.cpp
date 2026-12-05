@@ -1,6 +1,7 @@
 #include "components/ramses_esp/ramses_message.h"
 #include "components/ramses_esp/ramses_codec.h"
 #include "components/ramses_esp/ramses_poller.h"
+#include "components/ramses_esp/ramses_frame.h"
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -141,8 +142,159 @@ static void test_builder_variants() {
   raw.fields(RAMSES_F_ADDR0 | RAMSES_F_ADDR1 | RAMSES_MSG_W);
   check_type(raw, RAMSES_MSG_W); // Raw fields explicitly supplied type bits.
 }
+// No radio is attached to the native frame handler. Satisfy the optional RSSI
+// link dependency without linking or invoking the hardware CC1101 driver.
+uint8_t esphome::ramses_esp::CC1101Driver::read_rssi() { return 0; }
+
+static std::vector<uint8_t> wire_body(const RamsesMessage &m) {
+  const auto uart = m.to_uart_frame();
+  std::vector<uint8_t> body;
+  for (size_t i = 21; i + 2 < uart.size(); i += 2) {
+    CHECK(manchester_code_valid(uart[i]) && manchester_code_valid(uart[i + 1]));
+    body.push_back((manchester_decode(uart[i]) << 4) | manchester_decode(uart[i + 1]));
+  }
+  unsigned sum = 0;
+  for (uint8_t b : body) sum += b;
+  CHECK((sum & 255) == 0);
+  return body;
+}
+static void compare_protocol(const RamsesMessage &a, const RamsesMessage &b) {
+  CHECK(a.type == b.type);
+  CHECK((a.fields & 0x7F) == (b.fields & 0x7F)); // RSSI is host metadata.
+  CHECK((a.rx_fields & 0x7F) == (b.rx_fields & 0x7F));
+  CHECK(!std::memcmp(a.addr, b.addr, sizeof(a.addr)));
+  CHECK(!std::memcmp(a.param, b.param, sizeof(a.param)));
+  CHECK(!std::memcmp(a.opcode, b.opcode, sizeof(a.opcode)));
+  CHECK(a.len == b.len && a.n_payload == b.n_payload);
+  CHECK(!std::memcmp(a.payload, b.payload, a.len));
+  CHECK(a.csum == b.csum && a.is_valid() && b.is_valid());
+  CHECK(wire_body(a) == wire_body(b));
+  CHECK(a.to_uart_frame() == b.to_uart_frame());
+  CHECK(a.to_fifo_frame() == b.to_fifo_frame());
+}
+class NativeFrameDecoder : public RamsesFrameHandler {
+ public:
+  RamsesMessage decode(const RamsesMessage &source) {
+    unsigned callbacks = 0;
+    RamsesMessage decoded;
+    this->set_on_message_callback([&](const RamsesMessage &m) { decoded = m; ++callbacks; });
+    this->reset_rx(); this->rx_state_ = FRM_RX_IDLE;
+    const auto fifo = source.to_fifo_frame();
+    const size_t characters = source.to_uart_frame().size();
+    auto bit = [&](size_t position) { return (fifo[position / 8] >> (7 - position % 8)) & 1; };
+    // Simulate just the hardware UART, then use the real production RX decoder.
+    for (size_t i = 0; i < characters; ++i) {
+      CHECK(bit(i * 10) == 0 && bit(i * 10 + 9) == 1);
+      uint8_t byte = 0;
+      for (unsigned j = 0; j < 8; ++j) byte |= bit(i * 10 + 1 + j) << j;
+      this->process_rx_byte(byte);
+    }
+    for (size_t i = characters * 10; i < fifo.size() * 8; ++i) CHECK(bit(i) == 1);
+    CHECK(callbacks == 1);
+    this->set_on_message_callback(nullptr);
+    return decoded;
+  }
+};
+static void test_parser_type_vectors() {
+  struct Case { const char *verb; RamsesMsgType type; uint8_t fields, header, checksum, man_header, man_checksum;
+                uint8_t fifo26, fifo53, fifo54; };
+  // Fixed values independently derived from the protocol layout. RQ retains
+  // the experimental vector; other types use manually checked header/checksum.
+  const Case cases[] = {
+    {"RQ", RAMSES_MSG_RQ, 0x30, 0x0C, 0xF7, 0xAA, 0x55, 0x4A, 0xAD, 0x55},
+    {" I", RAMSES_MSG_I,  0x31, 0x1C, 0xE7, 0xA9, 0x56, 0x52, 0xAC, 0xD5},
+    {" W", RAMSES_MSG_W,  0x32, 0x2C, 0xD7, 0xA6, 0x59, 0x4C, 0xAD, 0x35},
+    {"RP", RAMSES_MSG_RP, 0x33, 0x3C, 0xC7, 0xA5, 0x5A, 0x54, 0xAC, 0xB5}};
+  for (const auto &c : cases) {
+    const std::string text = std::string("--- ") + c.verb + " --- 18:000730 01:067539 --:------ 30C9 001 00";
+    RamsesMessage m;
+    CHECK(m.from_hgi80(text));
+    CHECK(m.type == c.type && m.fields == c.fields);
+    CHECK((m.fields & RAMSES_F_MASK) == static_cast<uint8_t>(c.type));
+    CHECK(m.rx_fields == 0x33); // Opcode+length, addresses; never type bits.
+    CHECK(wire_header(m) == c.header && m.csum == c.checksum);
+    auto expected_body = hex("0C 48 02 DA 05 07 D3 30 C9 01 00 F7");
+    expected_body[0] = c.header; expected_body.back() = c.checksum;
+    CHECK(wire_body(m) == expected_body);
+    auto expected_uart = hex(
+      "55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 "
+      "FF 00 33 55 53 AA 5A 9A 6A AA A6 59 66 AA 99 "
+      "AA 95 59 A5 A5 AA 5A 69 AA A9 AA AA 55 95 35 55");
+    expected_uart[21] = c.man_header; expected_uart[43] = c.man_checksum;
+    CHECK(m.to_uart_frame() == expected_uart);
+    auto expected_fifo = hex(
+      "55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 55 "
+      "7F C0 16 65 55 65 4A B2 D4 B3 2B 4A B3 2D 35 33 4A B4 CC AB "
+      "54 D3 55 2D 4B 2A CB 54 B4 AB 4A CA B2 AD 55 54 D5 95 57");
+    expected_fifo[26] = c.fifo26; expected_fifo[53] = c.fifo53; expected_fifo[54] = c.fifo54;
+    CHECK(m.to_fifo_frame() == expected_fifo);
+    CHECK(m.to_hgi80() == text);
+    auto built = RamsesMessage::builder(c.type).from(gateway).to(controller).opcode(0x30C9).payload({0}).build();
+    compare_protocol(m, built);
+    NativeFrameDecoder decoder;
+    compare_protocol(m, decoder.decode(m));
+  }
+}
+static void test_parser_builder_matrix() {
+  const uint8_t addresses[] = {0x70, 0x40, 0x50, 0x30};
+  const uint8_t type_bits[] = {0x00, 0x10, 0x20, 0x30};
+  for (unsigned type = 0; type < 4; ++type) {
+    for (unsigned layout = 0; layout < 4; ++layout) {
+      for (unsigned params = 0; params < 4; ++params) {
+        for (unsigned length : {0u, 3u, 64u}) {
+          auto b = RamsesMessage::builder(static_cast<RamsesMsgType>(type));
+          for (unsigned i = 0; i < 3; ++i)
+            if (addresses[layout] & (RAMSES_F_ADDR0 << i)) b.addr(i, i == 1 ? controller : gateway);
+          if (params & 1) b.param0(23);
+          if (params & 2) b.param1(41);
+          std::vector<uint8_t> payload(length, 0x42);
+          b.opcode(0x30C9).payload(payload).rssi(45);
+          auto built = b.build();
+          const uint8_t expected_header = type_bits[type] | (layout << 2) |
+                                         ((params & 1) ? 2 : 0) | ((params & 2) ? 1 : 0);
+          CHECK(wire_header(built) == expected_header);
+          NativeFrameDecoder decoder;
+          compare_protocol(built, decoder.decode(built)); // Both optional binary parameters.
+          if (params & 2) continue; // HGI80 text has no representation for param1.
+          const auto text = built.to_hgi80();
+          RamsesMessage parsed;
+          CHECK(parsed.from_hgi80(text));
+          CHECK(parsed.to_hgi80() == text && wire_header(parsed) == expected_header);
+          CHECK(parsed.fields == built.fields && parsed.rx_fields == built.rx_fields);
+          CHECK(parsed.rssi == 45);
+          compare_protocol(built, parsed);
+        }
+      }
+    }
+  }
+}
+static void test_live_messages() {
+  const char *messages[] = {
+    "RQ --- 18:000730 01:067539 --:------ 30C9 001 00",
+    "RP --- 01:067539 18:000730 --:------ 30C9 003 0008DB",
+    "I --- 01:067539 --:------ 01:067539 1F09 003 FF0780",
+    "I --- 01:067539 --:------ 01:067539 2309 012 0008FC0108FC0208CA03092E"};
+  const uint8_t expected_headers[] = {0x0C, 0x3C, 0x18, 0x18};
+  const uint8_t expected_checksums[] = {0xF7, 0xE2, 0x79, 0xDB};
+  for (size_t i = 0; i < 4; ++i) {
+    const char *text = messages[i];
+    RamsesMessage parsed, reparsed;
+    CHECK(parsed.from_hgi80(text));
+    CHECK(wire_header(parsed) == expected_headers[i]);
+    CHECK(parsed.csum == expected_checksums[i]);
+    const auto canonical = parsed.to_hgi80();
+    CHECK(reparsed.from_hgi80(canonical) && reparsed.to_hgi80() == canonical);
+    compare_protocol(parsed, reparsed);
+    NativeFrameDecoder decoder;
+    compare_protocol(parsed, decoder.decode(parsed));
+  }
+}
 int main() {
+  test_parser_type_vectors();
+  test_parser_builder_matrix();
+  test_live_messages();
   test_poll_equivalence();
   test_builder_variants();
-  std::cout << "Builder: seven poll/parser pairs, golden FIFO and four message types passed\n";
+  std::cout << "Builder/parser: seven poll pairs, four fixed type vectors, 96 text pairs, "
+               "192 binary round trips and four live messages passed\n";
 }

@@ -200,6 +200,27 @@ builder and failed on the first query's binary header (RP instead of RQ).
 Builder-only checks cover RQ/I/W/RP, all four supported address layouts, both
 optional parameters, both opcode setters, pointer/span/vector/list/byte/packed
 payload APIs, empty payload, appended bindings, and reversed construction order.
-Expected type bits come from fixed protocol layout, not the HGI80 parser, whose
-non-RQ type synchronization is intentionally outside this change. Presence bits
-for opcode/length belong to `rx_fields`; the same low bits in `fields` encode type.
+Expected type bits come from fixed protocol layout. Parser tests additionally
+check literal RQ/I/W/RP headers, checksums and complete UART/FIFO vectors.
+Presence bits for opcode/length belong to `rx_fields`; the same low bits in
+`fields` encode type.
+
+## HGI80 parser consistency and binary round trips
+
+`MessageBuilderTest` also compares builder/parser results for all four message
+types, four address layouts, optional param0, RSSI and payload lengths 0/3/64
+(96 cases). A further matrix includes both optional binary parameters (192 cases).
+FIFO bits are unpacked by a small test UART reader and fed to the unchanged
+production `RamsesFrameHandler` decoder. No radio or UART driver is activated.
+`native_ramses_frame.cpp` adapts only MinGW's timeval/time_t timestamp mismatch;
+`cc1101_stubs/driver/uart.h` supplies the hardware-facing API declarations.
+
+The expanded test was run before the parser fix and failed on the I type's
+`fields` value. Tests preserve the E1 seven-query regression and the independent
+59-byte reference vector. Real RQ, RP, 1F09 and 2309 examples are also round-tripped.
+
+Text round trips use the existing canonical HGI80 formatting (RSSI marker and
+padded one-character verbs). The existing text format has no param1 field;
+param1 is covered by binary round trips rather than silently discarded in a
+text-equivalence assertion. Timestamp and measured RSSI are host metadata and
+are not expected to survive RF serialization. W examples run only natively.

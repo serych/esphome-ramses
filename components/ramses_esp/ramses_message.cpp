@@ -256,6 +256,7 @@ bool RamsesMessage::from_hgi80(const std::string &line) {
   if (verb_idx > 0) {
     if (tokens[0] != "---" && tokens[0] != "..." && tokens[0] != "???") {
       this->rssi = std::strtoul(tokens[0].c_str(), nullptr, 10);
+      this->fields |= RAMSES_F_RSSI;
     }
   }
 
@@ -271,6 +272,10 @@ bool RamsesMessage::from_hgi80(const std::string &line) {
     this->type = RAMSES_MSG_RP;
   else
     return false;
+
+  // Binary encoding and checksum use fields, while text formatting uses type.
+  this->fields = (this->fields & ~RAMSES_F_MASK) |
+                 (static_cast<uint8_t>(this->type) & RAMSES_F_MASK);
 
   size_t idx = verb_idx + 1;
 
@@ -341,7 +346,8 @@ bool RamsesMessage::from_hgi80(const std::string &line) {
   }
 
   this->csum = this->calculate_checksum();
-  this->rx_fields |= this->fields;
+  // Only presence flags belong here; the low fields bits encode message type.
+  this->rx_fields |= this->fields & ~RAMSES_F_MASK;
   return true;
 }
 
