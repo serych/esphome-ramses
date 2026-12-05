@@ -167,3 +167,25 @@ First hardware check: submit one read-only reference RQ, capture RF independentl
 and compare the pre-STX state/FIFO count, final state, TX result and RX restoration
 before testing long frames. Do not treat successful FIFO consumption as proof of
 valid RF modulation or of an Evohome response.
+
+## SPI initialization diagnostics
+
+The fixed SPI clock is 4 MHz, matching the hardware reference and remaining below
+CC1101 Table 22's 6.5 MHz continuous-burst limit. Initialization reports the device
+configuration and queries the actual frequency on ESP-IDF 5.1 or later. Older
+versions explicitly report that the query API is unavailable. `CC1101SpiLegacyTest`
+compiles and runs the same SPI tests with the pre-5.1 API surface.
+
+PATABLE configuration captures the complete 9-byte write TX/RX buffers, then
+three consecutive rounds of `BE 00`, `FE 00 00 00 00 00 00 00 00`, `BE 00`.
+Every call is a separate hardware-CS transaction. DEBUG output is emitted after
+capture, including raw status bytes. Write RX bytes are status, not a data echo.
+All reads must match the expected table; a data mismatch is latched only after
+all samples have been captured. A transport error stops capture immediately and
+marks its RX data unavailable. No retry rewrites the table.
+
+Tests enforce mode 0, 4 MHz, unchanged timing fields, dummy-byte contents and
+transaction lengths. They cover single/burst disagreement, corruption of the
+first or last table entry, failures at each diagnostic read, and a failed actual
+frequency query. These tests do not model electrical timing or prove that the
+physical board no longer reads 0xA0; that requires a new serial startup log.

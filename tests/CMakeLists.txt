@@ -161,3 +161,14 @@ add_executable(test_tx_codec
     ../components/ramses_esp/ramses_message.cpp
 )
 add_test(NAME TxCodecTest COMMAND test_tx_codec)
+
+# Exercise the compatibility branch where the device-frequency query API is absent.
+add_executable(test_cc1101_spi_legacy
+    test_cc1101_spi.cpp
+    ../components/ramses_esp/cc1101_driver.cpp
+    ../components/ramses_esp/ramses_codec.cpp
+    ../components/ramses_esp/ramses_message.cpp
+)
+target_include_directories(test_cc1101_spi_legacy BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cc1101_stubs)
+target_compile_definitions(test_cc1101_spi_legacy PRIVATE ESP_LOGV=ESP_LOGD ESP_IDF_VERSION_MINOR=0)
+add_test(NAME CC1101SpiLegacyTest COMMAND test_cc1101_spi_legacy)

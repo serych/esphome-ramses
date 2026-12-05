@@ -15,7 +15,11 @@ using namespace esphome::ramses_esp;
 static bool fail_transfer = false, fail_allocation = false;
 static int allocations = 0;
 static bool configuration_mode = false, fail_pa_write = false, fail_pa_read = false;
-static bool corrupt_pa_read = false;
+static bool corrupt_pa_read = false, corrupt_pa_burst = false, corrupt_pa_tail = false;
+static bool corrupt_pa_storage = false;
+static int pa_read_attempts = 0, fail_pa_read_at = -1;
+static int frequency_queries = 0;
+static bool fail_frequency_query = false;
 static uint8_t pa_table[8]{};
 static std::vector<std::vector<uint8_t>> transfers;
 // A task-clock-driven CC1101 FIFO model, used only by TX procedure tests.
@@ -99,6 +103,25 @@ struct RadioModel {
 };
 static RadioModel radio;
 
+esp_err_t spi_bus_add_device(spi_host_device_t, const spi_device_interface_config_t *cfg,
+                            spi_device_handle_t *handle) {
+  CHECK(cfg->clock_speed_hz == 4000000 && cfg->mode == 0);
+  CHECK(cfg->flags == SPI_DEVICE_NO_DUMMY);
+  CHECK(cfg->command_bits == 0 && cfg->address_bits == 0 && cfg->dummy_bits == 0);
+  CHECK(cfg->cs_ena_pretrans == 0 && cfg->cs_ena_posttrans == 0 && cfg->input_delay_ns == 0);
+  *handle = reinterpret_cast<void *>(1);
+  return ESP_OK;
+}
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+esp_err_t spi_device_get_actual_freq(spi_device_handle_t handle, int *khz) {
+  CHECK(handle != nullptr && khz != nullptr);
+  ++frequency_queries;
+  if (fail_frequency_query) return 2;
+  *khz = 4000;
+  return ESP_OK;
+}
+#endif
+
 void *heap_caps_malloc(size_t size, unsigned caps) {
   CHECK(caps == (MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
   if (fail_allocation) return nullptr;
@@ -109,6 +132,7 @@ void *heap_caps_malloc(size_t size, unsigned caps) {
 void heap_caps_free(void *p) { --allocations; std::free(p); }
 esp_err_t spi_device_transmit(spi_device_handle_t, spi_transaction_t *t) {
   CHECK(t->length > 0 && t->length <= 64 * 8 && t->length % 8 == 0);
+  CHECK(t->rxlength == 0 || t->rxlength == t->length);
   const size_t size = t->length / 8;
   auto *tx = (t->flags & SPI_TRANS_USE_TXDATA) ? t->tx_data : static_cast<const uint8_t *>(t->tx_buffer);
   auto *rx = (t->flags & SPI_TRANS_USE_RXDATA) ? t->rx_data : static_cast<uint8_t *>(t->rx_buffer);
@@ -131,10 +155,20 @@ esp_err_t spi_device_transmit(spi_device_handle_t, spi_transaction_t *t) {
       CHECK(size == 9);
       if (fail_pa_write) return 2;
       std::memcpy(pa_table, tx + 1, sizeof(pa_table));
-    } else if (tx[0] == (CC_PATABLE | CC_READ)) {
-      CHECK(size == 2);
-      if (fail_pa_read) return 2;
-      rx[1] = corrupt_pa_read ? 0 : pa_table[0];
+      if (corrupt_pa_storage) pa_table[0] = 0xA0;
+    } else if (tx[0] == (CC_PATABLE | CC_READ) || tx[0] == (CC_PATABLE | CC_READ | CC_BURST)) {
+      const bool burst = tx[0] == (CC_PATABLE | CC_READ | CC_BURST);
+      CHECK(size == (burst ? 9 : 2));
+      for (size_t i = 1; i < size; ++i) CHECK(tx[i] == 0);
+      ++pa_read_attempts;
+      if (fail_pa_read || pa_read_attempts == fail_pa_read_at) return 2;
+      if (burst) {
+        std::memcpy(rx + 1, pa_table, sizeof(pa_table));
+        if (corrupt_pa_burst) rx[1] = 0xA0;
+        if (corrupt_pa_tail) rx[8] = 1;
+      } else {
+        rx[1] = corrupt_pa_read ? 0xA0 : pa_table[0];
+      }
     }
   }
   return fail_transfer ? 2 : ESP_OK;
@@ -147,18 +181,28 @@ struct Driver : CC1101Driver {
 };
 static void check_pa_write() {
   const std::vector<uint8_t> expected = {CC_PATABLE | CC_BURST, 0x50, 0, 0, 0, 0, 0, 0, 0};
-  size_t writes = 0, reads = 0;
+  size_t writes = 0, reads = 0, burst_reads = 0;
+  size_t write_position = 0;
   for (const auto &t : transfers) {
     CHECK(t[0] != CC_PATABLE); // No single-entry writes.
     if (t[0] == (CC_PATABLE | CC_BURST)) {
       ++writes;
+      write_position = &t - transfers.data();
       CHECK(t == expected); // Header plus all eight entries: 72 SPI bits.
     }
     if (t[0] == (CC_PATABLE | CC_READ)) ++reads;
+    if (t[0] == (CC_PATABLE | CC_READ | CC_BURST)) ++burst_reads;
     if (t[0] == CC_FREND0 && t.size() == 2) CHECK(t[1] == 0x10);
     if (t[0] == CC_MDMCFG2 && t.size() == 2) CHECK(t[1] == 0x10);
   }
-  CHECK(writes == 1 && reads == 1 && allocations == 0);
+  CHECK(writes == 1 && reads == 6 && burst_reads == 3 && allocations == 0);
+  for (size_t i = 0; i < 9; ++i) {
+    const auto &read = transfers[write_position + 1 + i];
+    const bool burst = i % 3 == 1;
+    CHECK(read.size() == (burst ? 9 : 2));
+    CHECK(read[0] == (CC_PATABLE | CC_READ | (burst ? CC_BURST : 0)));
+    for (size_t j = 1; j < read.size(); ++j) CHECK(read[j] == 0);
+  }
 }
 
 static void test_pa_configuration() {
@@ -167,6 +211,9 @@ static void test_pa_configuration() {
   CC1101Driver initialized;
   CHECK(initialized.init(SPI2_HOST, 18, 23, 19, 21));
   check_pa_write();
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+  CHECK(frequency_queries > 0);
+#endif
   // Reconfiguration must restore the complete table, not just its first entry.
   std::memset(pa_table, 0xFF, sizeof(pa_table));
   transfers.clear();
@@ -196,7 +243,35 @@ static void test_pa_configuration() {
     CHECK(transfers.back()[0] == (CC_PATABLE | CC_READ));
     CHECK(allocations == 0);
   }
-  fail_pa_read = corrupt_pa_read = configuration_mode = false;
+  fail_pa_read = corrupt_pa_read = false;
+  // Each mismatch must finish all nine reads, without reprogramming the table.
+  for (bool *fault : {&corrupt_pa_read, &corrupt_pa_burst, &corrupt_pa_tail, &corrupt_pa_storage}) {
+    transfers.clear(); pa_read_attempts = 0; *fault = true;
+    Driver bad_table;
+    bad_table.apply_ramses_config();
+    CHECK(bad_table.failed() && pa_read_attempts == 9);
+    check_pa_write();
+    CHECK(transfers.back()[0] == (CC_PATABLE | CC_READ));
+    *fault = false;
+  }
+  for (int fail = 1; fail <= 9; ++fail) {
+    transfers.clear(); pa_read_attempts = 0; fail_pa_read_at = fail;
+    Driver failed_diagnostic;
+    failed_diagnostic.apply_ramses_config();
+    CHECK(failed_diagnostic.failed() && pa_read_attempts == fail && allocations == 0);
+    const auto transfer_count = transfers.size();
+    failed_diagnostic.apply_ramses_config();
+    CHECK(transfers.size() == transfer_count);
+  }
+  fail_pa_read_at = -1;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+  // A diagnostic frequency query error is logged, not a radio SPI failure.
+  fail_frequency_query = true;
+  CC1101Driver frequency_unknown;
+  CHECK(frequency_unknown.init(SPI2_HOST, 18, 23, 19, 21));
+  fail_frequency_query = false;
+#endif
+  configuration_mode = false;
 }
 
 static void reset_radio_model(RadioModel::Fault fault = RadioModel::NONE) {

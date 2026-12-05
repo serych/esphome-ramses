@@ -1,5 +1,6 @@
 #include "cc1101_driver.h"
 #include "esp_heap_caps.h"
+#include "esp_idf_version.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -9,9 +10,14 @@
 #include <atomic>
 #include <new>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 static const char *TAG = "ramses_esp.cc1101";
+// CC1101 datasheet, Table 22: continuous burst access without inter-byte delays
+// is limited to 6.5 MHz. Use the experimentally verified reference's 4 MHz.
+// https://www.ti.com/lit/ds/symlink/cc1101.pdf
+static constexpr int CC_SPI_CLOCK_HZ = 4000000;
 
 #define delayMicroseconds(us) esp_rom_delay_us(us)
 
@@ -107,7 +113,7 @@ bool CC1101Driver::init(spi_host_device_t host, gpio_num_t sck, gpio_num_t mosi,
 
   spi_device_interface_config_t devcfg = {
       .mode = 0,
-      .clock_speed_hz = 10000000, // 10 MHz
+      .clock_speed_hz = CC_SPI_CLOCK_HZ,
       .spics_io_num = this->cs_pin_,
       .flags = SPI_DEVICE_NO_DUMMY,
       .queue_size = 7,
@@ -118,6 +124,29 @@ bool CC1101Driver::init(spi_host_device_t host, gpio_num_t sck, gpio_num_t mosi,
     ESP_LOGE(TAG, "spi_bus_add_device failed: %d", ret);
     return false;
   }
+
+  ESP_LOGCONFIG(TAG, "SPI host=%d SCK=%d MOSI=%d MISO=%d CS=%d DMA=AUTO max_transfer=%u",
+                int(this->host_), int(this->sck_pin_), int(this->mosi_pin_),
+                int(this->miso_pin_), int(this->cs_pin_), unsigned(SPI_MAX_TRANSFER_SIZE));
+  ESP_LOGCONFIG(TAG, "SPI requested=%d Hz mode=%u (CPOL=%u CPHA=%u) flags=0x%08lX MSB-first full-duplex",
+                devcfg.clock_speed_hz, unsigned(devcfg.mode), unsigned(devcfg.mode >> 1),
+                unsigned(devcfg.mode & 1), static_cast<unsigned long>(devcfg.flags));
+  ESP_LOGCONFIG(TAG, "SPI command=%u address=%u dummy=%u input_delay=%d ns CS_pre=%u CS_post=%u queue=%d",
+                unsigned(devcfg.command_bits), unsigned(devcfg.address_bits), unsigned(devcfg.dummy_bits),
+                devcfg.input_delay_ns, unsigned(devcfg.cs_ena_pretrans), unsigned(devcfg.cs_ena_posttrans),
+                devcfg.queue_size);
+  // Public device-frequency query was added in ESP-IDF 5.1. Do not access
+  // private driver structures or report the requested clock as measured clock.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+  int actual_khz = 0;
+  const esp_err_t frequency_result = spi_device_get_actual_freq(this->spi_handle_, &actual_khz);
+  if (frequency_result == ESP_OK)
+    ESP_LOGCONFIG(TAG, "SPI actual frequency=%d kHz", actual_khz);
+  else
+    ESP_LOGW(TAG, "SPI actual frequency unavailable: query failed (%d)", frequency_result);
+#else
+  ESP_LOGCONFIG(TAG, "SPI actual frequency unavailable: ESP-IDF < 5.1 has no device query API");
+#endif
 
   this->strobe(CC_SRES);
   delayMicroseconds(500);
@@ -558,6 +587,73 @@ uint8_t CC1101Driver::read_rssi() {
   return static_cast<uint8_t>(-rssi);
 }
 
+bool CC1101Driver::write_and_diagnose_patable() {
+  // GFSK with FREND0.PA_POWER=0 uses PATABLE[0]. One burst writes all entries.
+  uint8_t write_tx[1 + CC_PA_MAX] = {CC_PATABLE | CC_BURST};
+  uint8_t write_rx[sizeof(write_tx)]{};
+  memcpy(write_tx + 1, CC_DEFAULT_PA, sizeof(CC_DEFAULT_PA));
+  const bool write_ok = this->spi_read_bytes(write_rx, write_tx, sizeof(write_tx));
+  struct Sample {
+    uint8_t tx[1 + CC_PA_MAX]{};
+    uint8_t rx[1 + CC_PA_MAX]{};
+    size_t length{0};
+    bool ok{false};
+  } samples[9];
+  size_t attempted = 0;
+  // Capture before logging; each helper call is a separate hardware-CS
+  // transaction. No writes or serial log delays between these read samples.
+  if (write_ok) {
+    for (size_t i = 0; i < 9; ++i) {
+      auto &sample = samples[i];
+      const bool burst = i % 3 == 1;
+      sample.tx[0] = CC_PATABLE | CC_READ | (burst ? CC_BURST : 0);
+      sample.length = burst ? 1 + CC_PA_MAX : 2;
+      sample.ok = this->spi_read_bytes(sample.rx, sample.tx, sample.length);
+      ++attempted;
+      if (!sample.ok)
+        break; // Communication errors remain latched; do not retry failed SPI.
+    }
+  }
+  auto log_capture = [](const char *label, unsigned index, const uint8_t *tx,
+                        const uint8_t *rx, size_t length, bool ok) {
+    char tx_hex[3 * (1 + CC_PA_MAX)]{}, rx_hex[3 * (1 + CC_PA_MAX)]{};
+    for (size_t i = 0; i < length; ++i) {
+      const char *separator = i + 1 == length ? "" : " ";
+      snprintf(tx_hex + 3 * i, sizeof(tx_hex) - 3 * i, "%02X%s", tx[i], separator);
+      if (ok)
+        snprintf(rx_hex + 3 * i, sizeof(rx_hex) - 3 * i, "%02X%s", rx[i], separator);
+    }
+    ESP_LOGD(TAG, "PATABLE %s[%u] length=%u bits TX=[%s] RX=[%s] result=%s",
+             label, index, unsigned(length * 8), tx_hex, ok ? rx_hex : "unavailable",
+             ok ? "OK" : "SPI error");
+  };
+  // RX during writes contains chip status, not an echo of the written table.
+  log_capture("write", 0, write_tx, write_rx, sizeof(write_tx), write_ok);
+  bool matches = write_ok && attempted == 9;
+  for (size_t i = 0; i < attempted; ++i) {
+    const auto &sample = samples[i];
+    log_capture(i % 3 == 1 ? "burst" : "single", unsigned(i / 3),
+                sample.tx, sample.rx, sample.length, sample.ok);
+    if (!sample.ok) {
+      matches = false;
+      continue;
+    }
+    if (memcmp(sample.rx + 1, CC_DEFAULT_PA, sample.length - 1) != 0)
+      matches = false;
+  }
+  for (size_t round = 0; round < 3; ++round) {
+    const size_t first = round * 3;
+    if (attempted >= first + 3 && samples[first].ok && samples[first + 1].ok && samples[first + 2].ok)
+      ESP_LOGD(TAG, "PATABLE round=%u single_before=0x%02X burst[0]=0x%02X single_after=0x%02X",
+               unsigned(round + 1), samples[first].rx[1], samples[first + 1].rx[1], samples[first + 2].rx[1]);
+  }
+  if (this->spi_failed_)
+    return false;
+  if (!matches)
+    return this->spi_fail("PATABLE diagnostic readback mismatch");
+  return true;
+}
+
 void CC1101Driver::apply_ramses_config() {
   this->enter_idle_mode();
   for (uint8_t i = 0; i < CC_PARAM_MAX; i++) {
@@ -565,21 +661,8 @@ void CC1101Driver::apply_ramses_config() {
   }
   // TX Fifo Threshold 17
   this->write_reg(CC_FIFOTHR, (CC_RAMSES_CFG[CC_FIFOTHR] & 0xF0) + 11);
-  // GFSK with FREND0.PA_POWER=0 uses PATABLE[0], matching the reference.
-  // CS deassertion resets the PATABLE index: all entries need one burst.
-  uint8_t pa_write[1 + CC_PA_MAX] = {CC_PATABLE | CC_BURST};
-  memcpy(pa_write + 1, CC_DEFAULT_PA, sizeof(CC_DEFAULT_PA));
-  uint8_t status;
-  if (!this->spi_write_bytes(&status, pa_write, sizeof(pa_write)))
+  if (!this->write_and_diagnose_patable())
     return;
-  const uint8_t pa0 = this->read_reg(CC_PATABLE);
-  if (this->spi_failed_)
-    return;
-  ESP_LOGD(TAG, "CC1101 PATABLE[0]=0x%02X", pa0);
-  if (pa0 != CC_DEFAULT_PA[0]) {
-    this->spi_fail("PATABLE[0] readback mismatch");
-    return;
-  }
   this->enter_rx_mode();
   if (this->spi_failed_)
     return;

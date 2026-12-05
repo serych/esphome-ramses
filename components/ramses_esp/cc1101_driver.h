@@ -64,6 +64,7 @@ public:
 
 protected:
   static constexpr size_t SPI_MAX_TRANSFER_SIZE = 64;
+  bool write_and_diagnose_patable();
   bool read_stable(uint8_t addr, uint8_t &value);
   bool wait_marcstate(uint8_t state, uint32_t timeout_us);
   bool restore_ramses_rx(bool reset_radio, void (*prepare_rx)(void *), void *rx_context);
