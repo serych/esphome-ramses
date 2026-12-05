@@ -1,6 +1,8 @@
 #include "cc1101_driver.h"
+#include "esp_heap_caps.h"
 #include "esp_rom_sys.h"
 #include "esphome/core/log.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -65,6 +67,10 @@ static const uint8_t CC_DEFAULT_PA[CC_PA_MAX] = {0xC3, 0, 0, 0, 0, 0, 0, 0};
 
 bool CC1101Driver::init(spi_host_device_t host, gpio_num_t sck, gpio_num_t mosi,
                         gpio_num_t miso, gpio_num_t cs) {
+  // A failed driver must be restarted with a new instance/device handle.
+  if (this->spi_handle_ != nullptr)
+    return false;
+  this->spi_failed_ = false;
   this->host_ = host;
   this->sck_pin_ = sck;
   this->mosi_pin_ = mosi;
@@ -86,7 +92,7 @@ bool CC1101Driver::init(spi_host_device_t host, gpio_num_t sck, gpio_num_t mosi,
       .sclk_io_num = this->sck_pin_,
       .quadwp_io_num = -1,
       .quadhd_io_num = -1,
-      .max_transfer_sz = 64,
+      .max_transfer_sz = SPI_MAX_TRANSFER_SIZE,
   };
   esp_err_t ret = spi_bus_initialize(this->host_, &buscfg, SPI_DMA_CH_AUTO);
   if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
@@ -123,7 +129,7 @@ bool CC1101Driver::init(spi_host_device_t host, gpio_num_t sck, gpio_num_t mosi,
   }
 
   this->apply_ramses_config();
-  return true;
+  return !this->spi_failed_;
 }
 
 void CC1101Driver::spi_reset() {
@@ -137,67 +143,117 @@ void CC1101Driver::spi_reset() {
   delayMicroseconds(41);
 }
 
+// Keep the full-duplex receive storage private: callers of spi_write_bytes()
+// provide space for the first (header/status) byte only.
 bool CC1101Driver::spi_write_bytes(uint8_t *status, const uint8_t *data,
                                    size_t len) {
-  if (len == 0 || this->spi_handle_ == nullptr)
+  if (status == nullptr)
+    return this->spi_fail("Missing status buffer");
+  *status = CC_CHIP_RDY;
+  uint8_t received[SPI_MAX_TRANSFER_SIZE]{};
+  if (!this->spi_read_bytes(received, data, len))
     return false;
-  spi_transaction_t t = {
-      .length = len * 8,
-      .tx_buffer = data,
-      .rx_buffer = status,
-  };
-  return spi_device_transmit(this->spi_handle_, &t) == ESP_OK;
+  *status = received[0];
+  return true;
+}
+
+bool CC1101Driver::spi_fail(const char *reason) {
+  if (!this->spi_failed_)
+    ESP_LOGE(TAG, "SPI communication stopped: %s", reason);
+  this->spi_failed_ = true;
+  return false;
 }
 
 bool CC1101Driver::spi_read_bytes(uint8_t *rx_data, const uint8_t *tx_data,
                                   size_t len) {
-  if (len == 0 || this->spi_handle_ == nullptr)
+  if (this->spi_failed_)
     return false;
-  spi_transaction_t t = {
-      .length = len * 8,
-      .tx_buffer = tx_data,
-      .rx_buffer = rx_data,
-  };
-  return spi_device_transmit(this->spi_handle_, &t) == ESP_OK;
+  if (len == 0 || len > SPI_MAX_TRANSFER_SIZE || rx_data == nullptr ||
+      tx_data == nullptr || this->spi_handle_ == nullptr)
+    return this->spi_fail("Invalid transfer arguments or uninitialized device");
+
+  spi_transaction_t t{};
+  t.length = len * 8;
+  uint8_t *dma = nullptr;
+  if (len <= sizeof(t.tx_data)) {
+    t.flags = SPI_TRANS_USE_TXDATA | SPI_TRANS_USE_RXDATA;
+    memcpy(t.tx_data, tx_data, len);
+  } else {
+    // Both DMA regions are aligned and padded to multiples of four bytes.
+    // Never pass caller stack/vector storage directly to DMA.
+    dma = static_cast<uint8_t *>(heap_caps_malloc(2 * SPI_MAX_TRANSFER_SIZE,
+                                                 MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (dma == nullptr)
+      return this->spi_fail("DMA buffer allocation failed");
+    memset(dma, 0, 2 * SPI_MAX_TRANSFER_SIZE);
+    memcpy(dma, tx_data, len);
+    t.tx_buffer = dma;
+    t.rx_buffer = dma + SPI_MAX_TRANSFER_SIZE;
+  }
+  esp_err_t ret = spi_device_transmit(this->spi_handle_, &t);
+  if (ret == ESP_OK)
+    memcpy(rx_data, dma == nullptr ? t.rx_data : dma + SPI_MAX_TRANSFER_SIZE, len);
+  if (dma != nullptr)
+    heap_caps_free(dma);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "spi_device_transmit failed: %d", ret);
+    return this->spi_fail("Transfer failed; restart required");
+  }
+  return true;
 }
 
 uint8_t CC1101Driver::read_reg(uint8_t addr) {
   uint8_t tx[2] = {static_cast<uint8_t>(addr | CC_READ), 0};
   uint8_t rx[2] = {0, 0};
-  this->spi_read_bytes(rx, tx, 2);
+  if (!this->spi_read_bytes(rx, tx, 2))
+    return 0;
   return rx[1];
 }
 
 uint8_t CC1101Driver::write_reg(uint8_t addr, uint8_t val) {
   uint8_t tx[2] = {addr, val};
   uint8_t status = 0;
-  this->spi_write_bytes(&status, tx, 2);
+  if (!this->spi_write_bytes(&status, tx, 2))
+    return CC_CHIP_RDY;
   return status;
 }
 
 uint8_t CC1101Driver::strobe(uint8_t cmd) {
   uint8_t status = 0;
-  this->spi_write_bytes(&status, &cmd, 1);
+  if (!this->spi_write_bytes(&status, &cmd, 1))
+    return CC_CHIP_RDY;
   return status;
 }
 
 uint8_t CC1101Driver::write_fifo(uint8_t b) {
   uint8_t res = this->write_reg(CC_FIFO, b);
-  return res & 0x0F;
+  return this->spi_failed_ ? 0 : res & 0x0F;
 }
 
 void CC1101Driver::write_fifo_burst(const uint8_t *data, size_t len) {
   if (len == 0)
     return;
-  std::vector<uint8_t> buf(len + 1);
-  buf[0] = CC_FIFO | CC_BURST;
-  memcpy(buf.data() + 1, data, len);
-  uint8_t status = 0;
-  this->spi_write_bytes(&status, buf.data(), buf.size());
+  // A FIFO can hold at most 64 bytes; this helper does not stream RF data.
+  if (data == nullptr || len > 64) {
+    this->spi_fail("Invalid FIFO burst");
+    return;
+  }
+  while (len > 0) {
+    const size_t count = std::min(len, SPI_MAX_TRANSFER_SIZE - 1);
+    uint8_t buf[SPI_MAX_TRANSFER_SIZE]{};
+    buf[0] = CC_FIFO | CC_BURST;
+    memcpy(buf + 1, data, count);
+    uint8_t status;
+    if (!this->spi_write_bytes(&status, buf, count + 1))
+      return;
+    data += count;
+    len -= count;
+  }
 }
 
 void CC1101Driver::enter_idle_mode() {
-  while (CC_STATE(this->strobe(CC_SIDLE)) != CC_STATE_IDLE) {
+  while (!this->spi_failed_ &&
+         CC_STATE(this->strobe(CC_SIDLE)) != CC_STATE_IDLE) {
     delayMicroseconds(10);
   }
 }
@@ -207,7 +263,8 @@ void CC1101Driver::enter_rx_mode() {
   this->write_reg(CC_IOCFG0, 0x2E);   // GDO0 not needed / async
   this->write_reg(CC_PKTCTRL0, 0x32); // Asynchronous, infinite packet
   this->strobe(CC_SFRX);
-  while (CC_STATE(this->strobe(CC_SRX)) != CC_STATE_RX) {
+  while (!this->spi_failed_ &&
+         CC_STATE(this->strobe(CC_SRX)) != CC_STATE_RX) {
     delayMicroseconds(10);
   }
 }
@@ -217,7 +274,8 @@ void CC1101Driver::enter_tx_mode() {
   this->write_reg(CC_PKTCTRL0, 0x02); // Fifo mode, infinite packet
   this->write_reg(CC_IOCFG0, 0x03);   // Falling edge, TX Fifo low
   this->strobe(CC_SFTX);
-  while (CC_STATE(this->strobe(CC_STX)) != CC_STATE_TX) {
+  while (!this->spi_failed_ &&
+         CC_STATE(this->strobe(CC_STX)) != CC_STATE_TX) {
     delayMicroseconds(10);
   }
 }
@@ -243,6 +301,8 @@ void CC1101Driver::apply_ramses_config() {
     this->write_reg(CC_PATABLE, CC_DEFAULT_PA[i]);
   }
   this->enter_rx_mode();
+  if (this->spi_failed_)
+    return;
   ESP_LOGI(TAG, "CC1101 configured for RAMSES II RX (868.3 MHz)");
 }
 
@@ -293,6 +353,8 @@ void CC1101Driver::apply_custom_tx_config(const CustomTxConfig &cfg) {
   this->write_reg(CC_IOCFG0, 0x06);
 
   this->strobe(CC_SFTX);
+  if (this->spi_failed_)
+    return;
   ESP_LOGV(TAG,
            "CC1101 custom TX profile applied (Freq: %lu Hz, Rate: %.1f Baud, "
            "Sync: %02X%02X)",

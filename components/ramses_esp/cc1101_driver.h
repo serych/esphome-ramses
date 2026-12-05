@@ -5,7 +5,6 @@
 #include "driver/spi_master.h"
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace esphome {
 namespace ramses_esp {
@@ -42,6 +41,10 @@ public:
   void apply_custom_tx_config(const CustomTxConfig &cfg);
 
 protected:
+  static constexpr size_t SPI_MAX_TRANSFER_SIZE = 64;
+  bool spi_fail(const char *reason);
+  // Latched: never continue a partially applied radio configuration after failure.
+  bool spi_failed_{false};
   void spi_reset();
   bool spi_write_bytes(uint8_t *status, const uint8_t *data, size_t len);
   bool spi_read_bytes(uint8_t *rx_data, const uint8_t *tx_data, size_t len);

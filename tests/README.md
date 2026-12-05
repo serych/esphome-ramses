@@ -124,3 +124,15 @@ To add coverage for a new opcode or vendor quirk:
 1. Open `tests/fixtures/parity_cases.json`.
 2. Add an entry with the test case name, description, raw HGI80 line, and expected decoded fields.
 3. Run `python3 tests/test_parity_harness.py` to verify that both `ramses_rf` and the C++ decoders pass.
+
+## CC1101 SPI safety regression
+
+`CC1101SpiTest` compiles the production CC1101 driver with target-local ESP-IDF
+stubs in `cc1101_stubs/`. The SPI double fills the complete receive region and
+checks transaction lengths, inline storage, DMA allocation, header status,
+FIFO burst segmentation, error latching, and allocation cleanup. Run it with
+`ctest --test-dir tests/build -R CC1101SpiTest --output-on-failure`.
+The stubs do not emulate the radio state machine, actual DMA, or GPIO routing.
+GDO0 input mode and the receive-only UART mapping still require an ESP-IDF build
+and later hardware verification. SPI errors stop further transfers until restart;
+this test does not imply that an unreachable radio can be forced into IDLE.

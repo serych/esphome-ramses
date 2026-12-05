@@ -143,3 +143,12 @@ add_test(NAME ParserCorpusTest COMMAND test_parser_corpus "${CMAKE_CURRENT_SOURC
 add_test(NAME DiscoveryTest COMMAND test_discovery)
 add_test(NAME NvsStorageTest COMMAND test_nvs_storage)
 add_test(NAME PollerTest COMMAND test_poller)
+
+# Compile the production driver against a small ESP-IDF SPI test double.
+add_executable(test_cc1101_spi
+    test_cc1101_spi.cpp
+    ../components/ramses_esp/cc1101_driver.cpp
+)
+target_include_directories(test_cc1101_spi BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cc1101_stubs)
+target_compile_definitions(test_cc1101_spi PRIVATE ESP_LOGV=ESP_LOGD)
+add_test(NAME CC1101SpiTest COMMAND test_cc1101_spi)

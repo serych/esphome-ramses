@@ -52,9 +52,19 @@ bool RamsesFrameHandler::init(uart_port_t uart_num, gpio_num_t gdo0_pin,
     return false;
   }
 
-  // Set UART pins: TX = gdo0_pin_ (CC1101 TX In), RX = gdo2_pin_ (CC1101 RX
-  // Out)
-  ret = uart_set_pin(this->uart_num_, this->gdo0_pin_, this->gdo2_pin_,
+  // TX uses the CC1101 FIFO over SPI; the hardware UART is receive-only.
+  // Reset GDO0 and disable the ESP32 output driver before
+  // the CC1101 can expose its FIFO status on this wire.
+  if (this->gdo0_pin_ != GPIO_NUM_NC) {
+    ret = gpio_reset_pin(this->gdo0_pin_);
+    if (ret == ESP_OK)
+      ret = gpio_set_direction(this->gdo0_pin_, GPIO_MODE_INPUT);
+    if (ret != ESP_OK) {
+      ESP_LOGE(TAG, "Failed to release GDO0: %d", ret);
+      return false;
+    }
+  }
+  ret = uart_set_pin(this->uart_num_, UART_PIN_NO_CHANGE, this->gdo2_pin_,
                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "uart_set_pin failed: %d", ret);
@@ -71,7 +81,7 @@ bool RamsesFrameHandler::init(uart_port_t uart_num, gpio_num_t gdo0_pin,
   uart_set_rx_timeout(this->uart_num_, 2);
 
   this->rx_enable();
-  ESP_LOGI(TAG, "UART%d initialized: RX=GPIO%d (GDO2), TX=GPIO%d (GDO0)",
+  ESP_LOGI(TAG, "UART%d initialized: RX=GPIO%d (GDO2), GDO0=GPIO%d input",
            this->uart_num_, this->gdo2_pin_, this->gdo0_pin_);
   return true;
 }
