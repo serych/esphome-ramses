@@ -63,7 +63,7 @@ static const uint8_t CC_RAMSES_CFG[CC_PARAM_MAX] = {
     0x09  // CC_TEST0
 };
 
-static const uint8_t CC_DEFAULT_PA[CC_PA_MAX] = {0xC3, 0, 0, 0, 0, 0, 0, 0};
+static const uint8_t CC_DEFAULT_PA[CC_PA_MAX] = {0x50, 0, 0, 0, 0, 0, 0, 0};
 
 bool CC1101Driver::init(spi_host_device_t host, gpio_num_t sck, gpio_num_t mosi,
                         gpio_num_t miso, gpio_num_t cs) {
@@ -297,8 +297,20 @@ void CC1101Driver::apply_ramses_config() {
   }
   // TX Fifo Threshold 17
   this->write_reg(CC_FIFOTHR, (CC_RAMSES_CFG[CC_FIFOTHR] & 0xF0) + 11);
-  for (uint8_t i = 0; i < CC_PA_MAX; i++) {
-    this->write_reg(CC_PATABLE, CC_DEFAULT_PA[i]);
+  // GFSK with FREND0.PA_POWER=0 uses PATABLE[0], matching the reference.
+  // CS deassertion resets the PATABLE index: all entries need one burst.
+  uint8_t pa_write[1 + CC_PA_MAX] = {CC_PATABLE | CC_BURST};
+  memcpy(pa_write + 1, CC_DEFAULT_PA, sizeof(CC_DEFAULT_PA));
+  uint8_t status;
+  if (!this->spi_write_bytes(&status, pa_write, sizeof(pa_write)))
+    return;
+  const uint8_t pa0 = this->read_reg(CC_PATABLE);
+  if (this->spi_failed_)
+    return;
+  ESP_LOGD(TAG, "CC1101 PATABLE[0]=0x%02X", pa0);
+  if (pa0 != CC_DEFAULT_PA[0]) {
+    this->spi_fail("PATABLE[0] readback mismatch");
+    return;
   }
   this->enter_rx_mode();
   if (this->spi_failed_)
