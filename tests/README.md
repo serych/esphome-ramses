@@ -189,3 +189,17 @@ transaction lengths. They cover single/burst disagreement, corruption of the
 first or last table entry, failures at each diagnostic read, and a failed actual
 frequency query. These tests do not model electrical timing or prove that the
 physical board no longer reads 0xA0; that requires a new serial startup log.
+
+## Message builder regression
+
+`MessageBuilderTest` compares seven real `RamsesPoller::build_poll_message()`
+queries with the RQ parser path, including complete UART/FIFO output and the
+independent 59-byte hardware vector. It was first run against the original
+builder and failed on the first query's binary header (RP instead of RQ).
+
+Builder-only checks cover RQ/I/W/RP, all four supported address layouts, both
+optional parameters, both opcode setters, pointer/span/vector/list/byte/packed
+payload APIs, empty payload, appended bindings, and reversed construction order.
+Expected type bits come from fixed protocol layout, not the HGI80 parser, whose
+non-RQ type synchronization is intentionally outside this change. Presence bits
+for opcode/length belong to `rx_fields`; the same low bits in `fields` encode type.

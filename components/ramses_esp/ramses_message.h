@@ -32,6 +32,7 @@ enum RamsesMsgType {
 #define RAMSES_F_PARAM0 0x04
 #define RAMSES_F_PARAM1 0x08
 #define RAMSES_F_RSSI 0x80
+// Presence bits below belong to rx_fields; fields bits 0..1 encode message type.
 #define RAMSES_F_OPCODE 0x01
 #define RAMSES_F_LEN 0x02
 
@@ -165,6 +166,7 @@ public:
         msg_.fields |= RAMSES_F_ADDR1;
       else if (index == 2)
         msg_.fields |= RAMSES_F_ADDR2;
+      msg_.rx_fields |= (RAMSES_F_ADDR0 << index);
     }
     return *this;
   }
@@ -172,26 +174,28 @@ public:
   RamsesMessageBuilder &opcode(uint16_t op) {
     msg_.opcode[0] = static_cast<uint8_t>((op >> 8) & 0xFF);
     msg_.opcode[1] = static_cast<uint8_t>(op & 0xFF);
-    msg_.fields |= RAMSES_F_OPCODE;
+    msg_.rx_fields |= RAMSES_F_OPCODE;
     return *this;
   }
 
   RamsesMessageBuilder &opcode(uint8_t op0, uint8_t op1) {
     msg_.opcode[0] = op0;
     msg_.opcode[1] = op1;
-    msg_.fields |= RAMSES_F_OPCODE;
+    msg_.rx_fields |= RAMSES_F_OPCODE;
     return *this;
   }
 
   RamsesMessageBuilder &param0(uint8_t p0) {
     msg_.param[0] = p0;
     msg_.fields |= RAMSES_F_PARAM0;
+    msg_.rx_fields |= RAMSES_F_PARAM0;
     return *this;
   }
 
   RamsesMessageBuilder &param1(uint8_t p1) {
     msg_.param[1] = p1;
     msg_.fields |= RAMSES_F_PARAM1;
+    msg_.rx_fields |= RAMSES_F_PARAM1;
     return *this;
   }
 
@@ -202,7 +206,7 @@ public:
     }
     msg_.len = static_cast<uint8_t>(copy_len);
     msg_.n_payload = static_cast<uint8_t>(copy_len);
-    msg_.fields |= RAMSES_F_LEN;
+    msg_.rx_fields |= RAMSES_F_LEN;
     return *this;
   }
 
@@ -222,7 +226,7 @@ public:
     if (msg_.len < RAMSES_MAX_PAYLOAD) {
       msg_.payload[msg_.len++] = byte;
       msg_.n_payload = msg_.len;
-      msg_.fields |= RAMSES_F_LEN;
+      msg_.rx_fields |= RAMSES_F_LEN;
     }
     return *this;
   }
@@ -232,7 +236,7 @@ public:
     size_t packed_len = StructFmt::pack(msg_.payload, args...);
     msg_.len = static_cast<uint8_t>(packed_len);
     msg_.n_payload = static_cast<uint8_t>(packed_len);
-    msg_.fields |= RAMSES_F_LEN;
+    msg_.rx_fields |= RAMSES_F_LEN;
     return *this;
   }
 
@@ -244,19 +248,23 @@ public:
       addr.to_bytes(msg_.payload + msg_.len + 3);
       msg_.len += 6;
       msg_.n_payload = msg_.len;
-      msg_.fields |= RAMSES_F_LEN;
+      msg_.rx_fields |= RAMSES_F_LEN;
     }
     return *this;
   }
 
   RamsesMessageBuilder &fields(uint8_t f) {
     msg_.fields |= f;
+    // Preserve this raw setter's OR semantics, including explicit type bits.
+    msg_.type = static_cast<RamsesMsgType>(msg_.fields & RAMSES_F_MASK);
+    msg_.rx_fields |= f & ~RAMSES_F_MASK;
     return *this;
   }
 
   RamsesMessageBuilder &rssi(uint8_t r) {
     msg_.rssi = r;
     msg_.fields |= RAMSES_F_RSSI;
+    msg_.rx_fields |= RAMSES_F_RSSI;
     return *this;
   }
 

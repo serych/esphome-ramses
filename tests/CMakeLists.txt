@@ -172,3 +172,12 @@ add_executable(test_cc1101_spi_legacy
 target_include_directories(test_cc1101_spi_legacy BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cc1101_stubs)
 target_compile_definitions(test_cc1101_spi_legacy PRIVATE ESP_LOGV=ESP_LOGD ESP_IDF_VERSION_MINOR=0)
 add_test(NAME CC1101SpiLegacyTest COMMAND test_cc1101_spi_legacy)
+
+add_executable(test_message_builder
+    test_message_builder.cpp
+    ../components/ramses_esp/ramses_codec.cpp
+    ../components/ramses_esp/ramses_message.cpp
+    ../components/ramses_esp/ramses_poller.cpp
+    ../components/ramses_esp/ramses_decoder.cpp
+)
+add_test(NAME MessageBuilderTest COMMAND test_message_builder)
