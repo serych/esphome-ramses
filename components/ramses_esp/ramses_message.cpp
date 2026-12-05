@@ -346,11 +346,19 @@ bool RamsesMessage::from_hgi80(const std::string &line) {
 }
 
 std::vector<uint8_t> RamsesMessage::to_raw_frame() const {
-  std::vector<uint8_t> frame;
-  // Preamble training sequence
-  for (int i = 0; i < 20; i++) {
-    frame.push_back(0x55);
-  }
+  return this->to_manchester_frame(20);
+}
+
+std::vector<uint8_t> RamsesMessage::to_uart_frame() const {
+  return this->to_manchester_frame(16);
+}
+
+std::vector<uint8_t> RamsesMessage::to_fifo_frame() const {
+  return pack_uart_8n1(this->to_uart_frame());
+}
+
+std::vector<uint8_t> RamsesMessage::to_manchester_frame(size_t preamble_length) const {
+  std::vector<uint8_t> frame(preamble_length, 0x55);
   // Sync bytes
   frame.push_back(0xFF);
   frame.push_back(0x00);

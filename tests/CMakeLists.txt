@@ -152,3 +152,10 @@ add_executable(test_cc1101_spi
 target_include_directories(test_cc1101_spi BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cc1101_stubs)
 target_compile_definitions(test_cc1101_spi PRIVATE ESP_LOGV=ESP_LOGD)
 add_test(NAME CC1101SpiTest COMMAND test_cc1101_spi)
+
+add_executable(test_tx_codec
+    test_tx_codec.cpp
+    ../components/ramses_esp/ramses_codec.cpp
+    ../components/ramses_esp/ramses_message.cpp
+)
+add_test(NAME TxCodecTest COMMAND test_tx_codec)

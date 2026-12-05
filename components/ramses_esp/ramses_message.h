@@ -96,13 +96,21 @@ struct RamsesMessage {
   uint8_t calculate_checksum() const;
   std::string to_hgi80() const;
   bool from_hgi80(const std::string &line);
+  // Legacy framing, retained for existing callers (20 preamble characters).
   std::vector<uint8_t> to_raw_frame() const;
+  // Reference TX framing: 16 preamble characters, sync, Manchester body, trailer.
+  std::vector<uint8_t> to_uart_frame() const;
+  // UART-packed TX data, including frames larger than the hardware FIFO.
+  std::vector<uint8_t> to_fifo_frame() const;
 
   static RamsesMessageBuilder builder(RamsesMsgType type = RAMSES_MSG_I);
   static RamsesMessageBuilder query();
   static RamsesMessageBuilder info();
   static RamsesMessageBuilder write();
   static RamsesMessageBuilder reply();
+
+private:
+  std::vector<uint8_t> to_manchester_frame(size_t preamble_length) const;
 };
 
 class RamsesMessageBuilder {
